@@ -1,0 +1,38 @@
+{
+  "engine": {
+    "commit": "0d71f963af9c94941f4a67e8ea145935651dd756",
+    "license": "MIT",
+    "url": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1117-0d71f96/sd-master-0d71f96-bin-win-vulkan-x64.zip",
+    "sha256": "0c11ec33b9c1a636f9f72e2bc537384b6c88cf88cd72c97d53f3d834980f27e8"
+  },
+  "models": [
+    {
+      "file": "Qwen_Image-Q3_K_S.gguf",
+      "source": "https://huggingface.co/QuantStack/Qwen-Image-GGUF/blob/257f261fa92593bed760aa6fa3f7921a49fea00f/Qwen_Image-Q3_K_S.gguf",
+      "license": "Apache-2.0",
+      "bytes": 8952609312,
+      "sha256": "64c7bc4206b892379b2f1594fd48da1279c1ae2bd0e3e5709794cbbd01eb5154"
+    },
+    {
+      "file": "Qwen_Image-Q2_K.gguf",
+      "source": "https://huggingface.co/QuantStack/Qwen-Image-GGUF/blob/257f261fa92593bed760aa6fa3f7921a49fea00f/Qwen_Image-Q2_K.gguf",
+      "license": "Apache-2.0",
+      "bytes": 7062518304,
+      "sha256": "a857b69b74337995224476244b8f652a32d28d1d330e405eaf8bd7ea3fe3fa6c"
+    },
+    {
+      "file": "Qwen_Image-VAE.safetensors",
+      "source": "https://huggingface.co/QuantStack/Qwen-Image-GGUF/blob/257f261fa92593bed760aa6fa3f7921a49fea00f/VAE/Qwen_Image-VAE.safetensors",
+      "license": "Apache-2.0",
+      "bytes": 253806246,
+      "sha256": "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f"
+    },
+    {
+      "file": "Qwen2.5-VL-7B-Instruct.Q3_K_S.gguf",
+      "source": "https://huggingface.co/mradermacher/Qwen2.5-VL-7B-Instruct-GGUF/blob/cfa2baa09946b211c107e6e104948987a64dd2c1/Qwen2.5-VL-7B-Instruct.Q3_K_S.gguf",
+      "license": "Apache-2.0 (upstream Qwen2.5-VL-7B-Instruct)",
+      "bytes": 3492367360,
+      "sha256": "852490ed88a9ba349f4e97797c84f30114388a4b5eb68efa93834eb056493513"
+    }
+  ]
+}

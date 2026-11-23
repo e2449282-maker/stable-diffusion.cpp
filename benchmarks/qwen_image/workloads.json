@@ -1,0 +1,34 @@
+{
+  "width": 384,
+  "height": 384,
+  "cfg": 2.5,
+  "flow_shift": 3,
+  "sampler": "euler",
+  "cases": [
+    {
+      "id": "still-life",
+      "seed": 4217,
+      "prompt": "Product photograph on a light wooden desk. A red ceramic mug stands to the left of a blue glass bottle. A single yellow lemon lies in front. Soft daylight, simple gray background.",
+      "checklist": ["red mug", "blue bottle", "yellow lemon", "mug to the left of bottle", "lemon in foreground"]
+    },
+    {
+      "id": "sign",
+      "seed": 1372,
+      "prompt": "A cozy street-front bakery at dusk. An illuminated sign above the glass entrance reads exactly BREAD in large white capital letters. A warm amber interior and two potted plants flank the entrance.",
+      "checklist": ["bakery exterior", "glass entrance", "warm interior", "two plants flanking the entrance", "exact legible text BREAD"]
+    },
+    {
+      "id": "landscape",
+      "seed": 9063,
+      "prompt": "A watercolor illustration of snowy mountains reflected in a quiet blue lake, with a small wooden cabin on the right shore and a pale orange sunrise. Wide serene composition.",
+      "checklist": ["snowy mountains", "blue lake", "mountain reflection", "cabin on right", "pale orange sunrise"]
+    }
+  ],
+  "configs": [
+    {"id": "baseline", "weight": "q3", "steps": 20, "max_vram": 5},
+    {"id": "steps", "weight": "q3", "steps": 8, "max_vram": 5},
+    {"id": "quant", "weight": "q2", "steps": 20, "max_vram": 5},
+    {"id": "combined", "weight": "q2", "steps": 8, "max_vram": 5},
+    {"id": "memory", "weight": "q2", "steps": 8, "max_vram": 3.5}
+  ]
+}
