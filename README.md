@@ -10,6 +10,12 @@
 
 Diffusion model(SD,Flux,Wan,...) inference in pure C/C++
 
+## Qwen-Image 单机推理优化课程项目
+
+课程分支 `course/qwen-image-benchmark` 以固定上游提交 `0d71f96` 为实验后端，包含 [Qwen-Image 基准、构建及复现指南](benchmarks/qwen_image/README.md)。实现三场景量化、采样步数、显存管理预算的消融，以及资产校验、容量错误自动回退和测试。
+
+核心项目独立于面向上游的文档候选分支 `pr/qwen-image-low-memory`，上游候选只包含模型指南改动。
+
 ***Note that this project is under active development. \
 API and command-line option may change frequently.***
 
