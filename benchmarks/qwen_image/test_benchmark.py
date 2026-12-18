@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -5,6 +6,8 @@ import tempfile
 import unittest
 
 import benchmark
+from verify_assets import verify_file
+from deploy import capacity_failure
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -66,6 +69,22 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual((result["success"], result["scheduled"]), (1, 2))
         self.assertEqual(result["wall_median_s"], 30)
         self.assertEqual(result["images_per_min_sequential"], 2)
+
+    def test_asset_verification_rejects_corruption_and_missing_files(self):
+        payload = b"model input"
+        entry = {"sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload)}
+        with tempfile.TemporaryDirectory() as temp:
+            asset = Path(temp) / "asset.gguf"
+            self.assertFalse(verify_file(asset, entry)["ok"])
+            asset.write_bytes(payload)
+            self.assertTrue(verify_file(asset, entry)["ok"])
+            asset.write_bytes(b"other input")
+            self.assertFalse(verify_file(asset, entry)["ok"])
+
+    def test_fallback_only_after_capacity_failure(self):
+        self.assertTrue(capacity_failure({"exit_code": 1}, "RAM weight capacity exceeded"))
+        self.assertFalse(capacity_failure({"exit_code": 0}, "RAM weight capacity exceeded"))
+        self.assertFalse(capacity_failure({"exit_code": 1}, "invalid model file"))
 
 
 if __name__ == "__main__":

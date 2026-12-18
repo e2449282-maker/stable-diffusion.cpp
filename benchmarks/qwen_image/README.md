@@ -8,6 +8,15 @@
 2. 下载 [Windows Vulkan Release](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1117-0d71f96) 和 [资产清单](assets.json) 中指定的四个模型组件。模型文件平铺到同一目录。各文件以清单中的 SHA-256 为准，可通过 `Get-FileHash -Algorithm SHA256 -LiteralPath <文件>` 检查。
 3. 使用发行包时，将 DLL 与 `sd-cli.exe` 放在同一目录。源码构建需 CMake、Visual Studio C++ 与 Vulkan SDK，先执行 `git submodule update --init --recursive`，再运行 `./benchmarks/qwen_image/build.ps1`。使用 `sd-cli.exe --list-devices` 检查 `Vulkan0` 和监控的 NVIDIA GPU 对应。
 
+正式测量前可一次校验全部权重及原始发行 ZIP，输出机器可读的校验记录。文件以 8 MiB 块读取，不必一次装入主存；任一文件缺失、长度或指纹异常时，命令返回非零退出码。
+
+```powershell
+python ./benchmarks/qwen_image/verify_assets.py --models ../models `
+  --release ../runtime.zip --output ../asset-verification.json
+```
+
+校验可能改变系统文件缓存。请在计时批次前独立运行，记录预热和缓存状态；不同方案的运行均应遵循同一测量协议。
+
 ## 运行实验
 
 从能够访问模型的工作目录执行。Windows 上可优先用同一工作目录下的相对模型路径。
@@ -36,3 +45,11 @@ python -m unittest discover -s benchmarks/qwen_image -v
 ## 低内存运行
 
 本机在 16 GB RAM 与 8 GB 显存的环境下出现过在映射权重时触发宿主 RAM 保护的情况。基准的保守配置显式使用 `--params-backend disk` 和 `--disable-prefetch`。它增加逐段同步加载开销。查看 `engine.log` 中第一条错误及 `run.json` 的退出码，保留失败数据以区分容量失败与有效的性能结果。
+
+面向交互任务的部署入口支持自定义提示词。`latency` 先使用组合配置，只有引擎报告 RAM/VRAM 容量错误时才以低预算配置补跑一次；`memory` 直接使用低预算配置。每次尝试均保留日志、指标与图片，部署记录汇总尝试耗时。可能仍受主机内存约束。正式性能对比继续使用 `benchmark.py` 的固定配置。
+
+```powershell
+python ./benchmarks/qwen_image/deploy.py --cli ../runtime/sd-cli.exe `
+  --models ../models --output ../deployment --seed 4217 `
+  --prompt "A red mug beside a blue bottle on a wooden desk" --policy latency
+```
