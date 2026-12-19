@@ -1,0 +1,2 @@
+# batch.json identifies this input by its exact bytes on every platform.
+workloads.json text eol=lf

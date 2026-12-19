@@ -1,9 +1,12 @@
 import hashlib
 import json
 from pathlib import Path
-import struct
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PIL import Image
 
 import benchmark
 from verify_assets import verify_file
@@ -52,14 +55,46 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(benchmark.phase_times("No completed phases"),
                          {"conditioning_s": None, "denoise_s": None, "decode_s": None})
 
-    def test_png_dimensions_and_invalid_header(self):
+    def test_png_dimensions_and_truncation(self):
         with tempfile.TemporaryDirectory() as temp:
             image = Path(temp) / "image.png"
-            image.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + struct.pack(">II", 384, 512))
+            Image.new("RGB", (384, 512)).save(image)
             self.assertEqual(benchmark.image_dimensions(image), (384, 512))
-            image.write_bytes(b"corrupt")
-            with self.assertRaises(ValueError):
+            payload = image.read_bytes()
+            for incomplete in (b"corrupt", payload[:24], payload[:-1]):
+                image.write_bytes(incomplete)
+                with self.assertRaises((ValueError, OSError)):
+                    benchmark.image_dimensions(image)
+
+    def test_png_rejects_bad_data_crc(self):
+        with tempfile.TemporaryDirectory() as temp:
+            image = Path(temp) / "image.png"
+            Image.new("RGB", (32, 32)).save(image)
+            data = bytearray(image.read_bytes())
+            data[data.index(b"IDAT") + 4] ^= 1
+            image.write_bytes(data)
+            with self.assertRaises(SyntaxError):
                 benchmark.image_dimensions(image)
+
+    def test_gpu_sample_before_start_is_not_a_workload_measurement(self):
+        with tempfile.TemporaryDirectory() as temp, patch("benchmark.GpuMonitor") as monitor, \
+                patch("benchmark.subprocess.run") as run:
+            args = SimpleNamespace(output=Path(temp), cli="sd-cli", models=Path("models"),
+                                   backend="vulkan0", gpu_index=0, timeout=5)
+            monitor.return_value.start = 0
+            monitor.return_value.samples = [(0, 700, 0, 40)]
+
+            def produce_png(argv, **kwargs):
+                Image.new("RGB", (384, 384)).save(argv[argv.index("--output") + 1])
+                return SimpleNamespace(returncode=0)
+
+            run.side_effect = produce_png
+            result = benchmark.run_one(args, self.suite, self.suite["cases"][0],
+                                       self.suite["configs"][0], "missing-samples")
+            self.assertIsNotNone(result["image_sha256"])
+            self.assertEqual(result["gpu_samples_during_run"], 0)
+            self.assertIn("No GPU samples", result["error"])
+            self.assertEqual(benchmark.summarize([result])["baseline"]["success"], 0)
 
     def test_failed_runs_are_counted_but_excluded_from_metrics(self):
         good = {"config": "baseline", "image_sha256": "abc", "error": None,
@@ -85,6 +120,9 @@ class BenchmarkTests(unittest.TestCase):
         self.assertTrue(capacity_failure({"exit_code": 1}, "RAM weight capacity exceeded"))
         self.assertFalse(capacity_failure({"exit_code": 0}, "RAM weight capacity exceeded"))
         self.assertFalse(capacity_failure({"exit_code": 1}, "invalid model file"))
+
+    def test_timeout_is_not_a_capacity_exit(self):
+        self.assertFalse(capacity_failure({"exit_code": None}, "RAM graph capacity exceeded"))
 
 
 if __name__ == "__main__":

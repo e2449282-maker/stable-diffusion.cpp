@@ -9,11 +9,12 @@ from pathlib import Path
 import platform
 import re
 import statistics
-import struct
 import subprocess
 import threading
 import time
 from datetime import datetime, timezone
+
+from PIL import Image
 
 
 SUITE = Path(__file__).with_name("workloads.json")
@@ -41,11 +42,16 @@ def command(cli, model_dir, suite, case, config, output, backend):
 
 
 def image_dimensions(path):
+    """Check chunk integrity and force decoding before accepting an output."""
     with path.open("rb") as stream:
-        prefix = stream.read(24)
-    if len(prefix) != 24 or prefix[:8] != b"\x89PNG\r\n\x1a\n" or prefix[12:16] != b"IHDR":
-        raise ValueError(f"Invalid PNG header: {path}")
-    return struct.unpack(">II", prefix[16:24])
+        stream.seek(-12, os.SEEK_END)
+        if stream.read() != b"\x00\x00\x00\x00IEND\xaeB`\x82":
+            raise ValueError(f"Missing PNG end marker: {path}")
+    with Image.open(path, formats=["PNG"]) as image:
+        image.verify()
+    with Image.open(path, formats=["PNG"]) as image:
+        image.load()
+        return image.size
 
 
 def phase_times(log):
@@ -124,7 +130,7 @@ def run_one(args, suite, case, config, run_id):
             if image_dimensions(image) != (suite["width"], suite["height"]):
                 raise ValueError("Output image dimensions differ from the workload")
             image_hash = hashlib.sha256(image.read_bytes()).hexdigest()
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
             issue = str(error)
     elif issue is None:
         issue = f"sd-cli exited with status {return_code}"
@@ -135,6 +141,8 @@ def run_one(args, suite, case, config, run_id):
         writer.writerows(samples)
     workload_samples = [row for row in samples if start_offset <= row[0] <= start_offset + wall]
     prior_samples = [row for row in samples if row[0] <= start_offset]
+    if issue is None and not workload_samples:
+        issue = "No GPU samples during inference"
     result = {
         "id": run_id, "case": case["id"], "config": config["id"],
         "seed": case["seed"], "width": suite["width"], "height": suite["height"],

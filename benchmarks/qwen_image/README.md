@@ -4,7 +4,7 @@
 
 ## 准备与构建
 
-1. 安装 Python 3.10 或更高版本。确保 `nvidia-smi` 在 PATH 中。
+1. 安装 Python 3.10 或更高版本，运行 `python -m pip install Pillow` 安装图像校验依赖。确保 `nvidia-smi` 在 PATH 中。
 2. 下载 [Windows Vulkan Release](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1117-0d71f96) 和 [资产清单](assets.json) 中指定的四个模型组件。模型文件平铺到同一目录。各文件以清单中的 SHA-256 为准，可通过 `Get-FileHash -Algorithm SHA256 -LiteralPath <文件>` 检查。
 3. 使用发行包时，将 DLL 与 `sd-cli.exe` 放在同一目录。源码构建需 CMake、Visual Studio C++ 与 Vulkan SDK，先执行 `git submodule update --init --recursive`，再运行 `./benchmarks/qwen_image/build.ps1`。使用 `sd-cli.exe --list-devices` 检查 `Vulkan0` 和监控的 NVIDIA GPU 对应。
 
@@ -30,7 +30,9 @@ python ./benchmarks/qwen_image/benchmark.py `
 python -m unittest discover -s benchmarks/qwen_image -v
 ```
 
-输出目录必须是新目录。为避免两组实验争用同一块 GPU，应串行运行。 `--case` 和 `--config` 都可以重复传入。每次运行生成 `run.json`、`engine.log` 和 `gpu.csv`。只有引擎成功退出并写入预期大小的 PNG 时，结果才参与耗时和吞吐汇总。每次运行启动独立的 CLI 进程，系统文件缓存仍可能跨运行保留。
+输出目录必须是新目录。为避免两组实验争用同一块 GPU，应串行运行。`--case` 和 `--config` 都可以重复传入。每次运行生成 `run.json`、`engine.log` 和 `gpu.csv`。每次启动独立的 CLI 进程，系统文件缓存仍可能跨运行保留。
+
+有效测量要求进程成功退出、PNG 结束块完整、校验及解码通过、尺寸符合负载，并且推理期间至少有一个整卡采样点。图像检查在计时结束后执行。监控缺失时保留成图和指纹，标记测量失败并排除出汇总。检查 `run.json` 内的 `error`、`exit_code` 和 `gpu_samples_during_run` 可定位失败环节。超时不触发容量回退。
 
 | 配置 | 扩散 GGUF | Euler 采样 | Vulkan 预算 |
 |---|---|---:|---:|

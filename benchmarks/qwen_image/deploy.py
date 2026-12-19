@@ -8,7 +8,7 @@ from benchmark import SUITE, WEIGHTS, run_one, write_json
 
 
 def capacity_failure(record, log):
-    if record["exit_code"] == 0:
+    if record["exit_code"] in (None, 0):
         return False
     return any(message in log.lower() for message in (
         "ram weight capacity exceeded", "ram graph capacity exceeded",
