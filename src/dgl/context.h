@@ -33,6 +33,8 @@ namespace sd::dgl {
 
         std::mutex mutex;
         RunEvents* active_run = nullptr;
+        bool generating       = false;
+        bool probing_model    = false;
         RunCallbacks callbacks;
         FileAccessPolicy file_access;
         std::shared_ptr<SDBackendPool> backends = std::make_shared<SDBackendPool>();
@@ -40,8 +42,9 @@ namespace sd::dgl {
         std::map<ResourceKey, Resource> resources;
         uint64_t resource_epoch = 0;
         const bool keep_resources;
-        bool batched_cfg    = true;
-        bool embed_metadata = true;
+        bool batched_cfg        = true;
+        bool embed_metadata     = true;
+        bool log_execution_time = true;
 
         explicit Context(bool keep_resources = true);
         void set(const std::string& key, const std::string& value);
@@ -50,6 +53,7 @@ namespace sd::dgl {
         Value derive_model(const Value& base, std::shared_ptr<const models::LoraConfig> loras);
         bool evict_idle_resource();
         void prune_expired_resources();
+        void unload_models();
 
         sd::ParallelExecutor* tensor_executor() const { return model_execution_.tensor_executor.get(); }
         bool auto_fit() const { return auto_fit_; }
@@ -67,10 +71,15 @@ namespace sd::dgl {
         Value cache_resource(ResourceKey identity, std::string revision, std::string lora_revision, ModelLoader::Dependencies dependencies, Value value, uint64_t last_use);
         bool auto_fit_ = true;
         models::ModelExecutionOptions model_execution_;
+        SDBackendAssignment linear_type_;
         size_t conditioning_cache_size_;
         void set_model_execution_option(const std::string& key, const std::string& value);
     };
 
 }  // namespace sd::dgl
+
+struct sd_dgl_ctx_t : sd::dgl::Context {
+    using Context::Context;
+};
 
 #endif  // __SD_DGL_CONTEXT_H__

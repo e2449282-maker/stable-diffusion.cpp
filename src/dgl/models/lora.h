@@ -21,7 +21,8 @@ namespace sd::dgl::models {
 
     struct LoraBinding {
         std::shared_ptr<const LoraFile> file;
-        float weight = 1.0f;
+        float weight       = 1.0f;
+        bool require_match = true;
     };
 
     struct LoraConfig {
@@ -29,8 +30,7 @@ namespace sd::dgl::models {
         lora_apply_mode_t mode = LORA_APPLY_AUTO;
     };
 
-    lora_apply_mode_t resolve_lora_mode(lora_apply_mode_t mode, const ModelLoader& loader,
-                                       SDBackendManager& backends, SDBackendModule module, bool row_split = false);
+    lora_apply_mode_t resolve_lora_mode(lora_apply_mode_t mode, const ModelLoader& loader, SDBackendManager& backends, SDBackendModule module, bool row_split = false);
 
     class LoraExecution {
         std::vector<std::shared_ptr<LoraModel>> models_;
@@ -41,7 +41,7 @@ namespace sd::dgl::models {
     public:
         void end();
         void reset();
-        bool prepare(const LoraConfig& config, const std::shared_ptr<ModelManager::ResourceHandle>& weights, SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool immediately);
+        bool prepare(const LoraConfig& config, const std::shared_ptr<ModelManager::ResourceHandle>& weights, SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool merge_weights);
         const std::shared_ptr<WeightAdapter>& adapter() const { return adapter_; }
     };
 

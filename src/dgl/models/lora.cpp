@@ -8,23 +8,52 @@
 
 namespace sd::dgl::models {
 
-    lora_apply_mode_t resolve_lora_mode(lora_apply_mode_t mode, const ModelLoader& loader,
-                                       SDBackendManager& backends, SDBackendModule module, bool row_split) {
+#ifndef SD_USE_UPSTREAM_GGML
+    // Merging a LoRA into a weight that isn't F32 or F16 adds in F32 and writes the sum back with a CPY to the
+    // weight's type. Not every backend has that CPY for fp8 (Vulkan has none).
+    static bool supports_writeback(ggml_backend_t backend, ggml_type type) {
+        if (!backend)
+            return false;
+        ggml_init_params params = {ggml_tensor_overhead() * 4, nullptr, true};
+        ggml_context* ctx       = ggml_init(params);
+        if (!ctx)
+            return false;
+        ggml_tensor* sum     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+        ggml_tensor* weight  = ggml_new_tensor_1d(ctx, type, 256);
+        const bool supported = ggml_backend_supports_op(backend, ggml_cpy(ctx, sum, weight));
+        ggml_free(ctx);
+        return supported;
+    }
+#endif
+
+    lora_apply_mode_t resolve_lora_mode(lora_apply_mode_t mode, const ModelLoader& loader, SDBackendManager& backends, SDBackendModule module, bool row_split) {
         if (mode != LORA_APPLY_AUTO)
             return mode;
-        // Offloading can signal limited compute memory, so avoid merged copies in auto mode.
-        if (row_split || backends.params_backend_is_disk(module) ||
-            backends.params_backend(module) != backends.runtime_backend(module))
-            return LORA_APPLY_AT_RUNTIME;
+        if (row_split || backends.params_backend_is_disk(module))
+            return LORA_APPLY_FORWARD;
+        const auto params = backends.params_backend(module);
+        if (params != backends.runtime_backend(module) && !sd_backend_is_cpu(params))
+            return LORA_APPLY_FORWARD;
 
-        const auto& tensors  = loader.get_tensor_storage_map();
-        const bool quantized = std::any_of(tensors.begin(), tensors.end(), [](const auto& entry) {
+        const auto& tensors = loader.get_tensor_storage_map();
+#ifndef SD_USE_UPSTREAM_GGML
+        const bool e4m3_writeback = supports_writeback(backends.runtime_backend(module), GGML_TYPE_F8_E4M3);
+#endif
+        const bool quantized = std::any_of(tensors.begin(), tensors.end(), [&](const auto& entry) {
             const auto& tensor = entry.second;
-            return tensor.is_int8_tensorwise || tensor.w4_convrot_kind ||
-                   ggml_is_quantized(tensor.type) ||
-                   (tensor.expected_type < GGML_TYPE_COUNT && ggml_is_quantized(tensor.expected_type));
+#ifndef SD_USE_UPSTREAM_GGML
+            // fp8 weights merge only where the backend can write F32 back to them: E4M3 where it has that CPY,
+            // E5M2 never. (Upstream ggml loads fp8 as F16, so this doesn't arise there.)
+            const ggml_type type = tensor.expected_type < GGML_TYPE_COUNT ? tensor.expected_type : tensor.type;
+            if (type == GGML_TYPE_F8_E5M2 || (type == GGML_TYPE_F8_E4M3 && !e4m3_writeback))
+                return true;
+#endif
+            return tensor.w4_convrot_kind ||
+                   (!tensor.is_int8_tensorwise &&
+                    (ggml_is_quantized(tensor.type) ||
+                     (tensor.expected_type < GGML_TYPE_COUNT && ggml_is_quantized(tensor.expected_type))));
         });
-        return quantized ? LORA_APPLY_AT_RUNTIME : LORA_APPLY_IMMEDIATELY;
+        return quantized ? LORA_APPLY_FORWARD : LORA_APPLY_MERGE;
     }
 
     static bool is_patch_tensor(std::string_view suffix) {
@@ -38,7 +67,7 @@ namespace sd::dgl::models {
 
     void LoraExecution::end() {
         for (const auto& model : models_) {
-            if (adapter_ && (!model->applied_lora_tensors.empty() || !model->skipped_incompatible_lora_tensors.empty())) {
+            if (!model->applied_lora_tensors.empty() || !model->skipped_incompatible_lora_tensors.empty()) {
                 model->stat(true, sd_backend_module_name(module_));
                 model->applied_lora_tensors.clear();
                 model->skipped_incompatible_lora_tensors.clear();
@@ -54,11 +83,14 @@ namespace sd::dgl::models {
         ready_ = false;
     }
 
-    bool LoraExecution::prepare(const LoraConfig& config, const std::shared_ptr<ModelManager::ResourceHandle>& weights, SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool immediately) {
+    bool LoraExecution::prepare(const LoraConfig& config, const std::shared_ptr<ModelManager::ResourceHandle>& weights, SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool merge_weights) {
         if (ready_)
             return true;
         std::vector<ModelManager::LoraSpec> specs;
+        std::set<std::string> optional_paths;
+        std::set<std::string> strict_paths;
         for (const auto& binding : config.bindings) {
+            (binding.require_match ? strict_paths : optional_paths).insert(binding.file->path);
             ModelManager::LoraSpec spec;
             spec.path       = binding.file->path;
             spec.multiplier = binding.weight;
@@ -77,6 +109,7 @@ namespace sd::dgl::models {
         const auto names     = weights->tensor_names();
         std::vector<std::shared_ptr<LoraModel>> models;
         std::set<std::string> targets;
+        std::vector<ModelManager::LoraSpec> matched;
         for (auto& spec : specs) {
             auto model = std::make_shared<LoraModel>(spec.path, backend, params_backend, weights, spec.file_id,
                                                      version, residency, backends.params_backend_follows_runtime(module));
@@ -98,19 +131,24 @@ namespace sd::dgl::models {
                     }
                 }
             }
-            if (!matches)
-                throw std::runtime_error("LoRA '" + spec.path + "' has no matching model weights");
+            if (!matches) {
+                if (!optional_paths.count(spec.path) || strict_paths.count(spec.path))
+                    throw std::runtime_error("LoRA '" + spec.path + "' has no matching model weights");
+                LOG_INFO("LoRA '%s' has no weights for %s, skipping", spec.path.c_str(), sd_backend_module_name(module));
+                continue;
+            }
             model->multiplier = spec.multiplier;
             spec.prepared     = model;
+            matched.push_back(spec);
             models.push_back(std::move(model));
         }
-        if (!weights->set_loras(immediately ? std::move(specs) : std::vector<ModelManager::LoraSpec>{},
-                                version, immediately ? std::move(targets) : std::set<std::string>{}))
+        if (!weights->set_loras(merge_weights ? std::move(matched) : std::vector<ModelManager::LoraSpec>{},
+                                version, merge_weights ? std::move(targets) : std::set<std::string>{}))
             return false;
-        if (!immediately && !models.empty())
+        if (!merge_weights && !models.empty())
             adapter_ = std::make_shared<MultiLoraAdapter>(models);
         if (!models.empty())
-            LOG_INFO("apply lora %s", immediately ? "immediately" : "at runtime");
+            LOG_INFO("LoRA apply mode: %s", sd_lora_apply_mode_name(merge_weights ? LORA_APPLY_MERGE : LORA_APPLY_FORWARD));
         module_ = module;
         models_ = std::move(models);
         ready_  = true;

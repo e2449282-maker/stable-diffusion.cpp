@@ -104,6 +104,7 @@ namespace sd::dgl::models {
         if (model == nullptr) {
             return true;
         }
+        model->set_linear_i8_enabled(params.linear_i8);
         // Keep tensor metadata alive until ModelManager unregisters the resource.
         Model::RunnerRegistration registration{[model] { model->runner_end(); }, {}};
         if constexpr (std::is_base_of_v<GGMLRunner, T> || std::is_same_v<T, Conditioner> ||
@@ -217,6 +218,7 @@ namespace sd::dgl::models {
             split_device_limits.emplace_back(backend, 0);
         }
         model_.model_weights->set_split_buffer_type(main_backend, split_buft, split_device_limits);
+        model->set_linear_i8_enabled(false);
 
         std::map<std::string, ggml_tensor*> split_tensors;
         if constexpr (std::is_base_of_v<Conditioner, T>) {
@@ -306,7 +308,7 @@ namespace sd::dgl::models {
 
         model->set_runtime_backends(module_backends);
         model->set_graph_cut_layer_split_enabled(true);
-        model_.model_weights->set_layer_split(true);
+        model_.model_weights->set_layer_split(true, module_backends);
         const bool params_follow_runtime      = backend_manager.params_backend_follows_runtime(module) ||
                                                 backend_manager.params_backend_is_disk(module);
         ggml_backend_t initial_params_backend = params_follow_runtime ? module_backends[0] : params_backend_for();
@@ -411,15 +413,15 @@ namespace sd::dgl::models {
             return;
         const auto mode      = model_.lora_mode();
         const auto& loader   = model_.model_weights->loader();
-        const bool row_split = mode != LORA_APPLY_AT_RUNTIME && split_active(SDSplitMode::ROW);
-        if (mode == LORA_APPLY_IMMEDIATELY) {
+        const bool row_split = mode != LORA_APPLY_FORWARD && split_active(SDSplitMode::ROW);
+        if (mode == LORA_APPLY_MERGE) {
             const auto& tensors = loader.get_tensor_storage_map();
-            apply_lora_immediately_ = !row_split &&
-                                      std::none_of(tensors.begin(), tensors.end(), [](const auto& entry) {
-                                          return entry.second.is_int8_tensorwise || entry.second.w4_convrot_kind;
-                                      });
+            merge_lora_weights_ = !row_split &&
+                                  std::none_of(tensors.begin(), tensors.end(), [](const auto& entry) {
+                                      return entry.second.w4_convrot_kind != 0;
+                                  });
         } else {
-            apply_lora_immediately_ = resolve_lora_mode(mode, loader, backend_manager, module, row_split) == LORA_APPLY_IMMEDIATELY;
+            merge_lora_weights_ = resolve_lora_mode(mode, loader, backend_manager, module, row_split) == LORA_APPLY_MERGE;
         }
     }
 
@@ -431,8 +433,29 @@ namespace sd::dgl::models {
         return {std::move(build_params), version, model_.model_weights->loader().get_tensor_storage_map(), backend_manager, model_.model_weights};
     }
 
-    bool ModelRuntime::flash_attention_for() {
-        return params.flash_attn_mode == OperatorMode::Auto ? supports_operation(BackendProbeOperation::FlashAttention) : params.flash_attn_mode == OperatorMode::On;
+    SDAttentionType ModelRuntime::attention_type_for() {
+        const bool diffusion = component == ModelComponent::Diffusion || component == ModelComponent::HighNoiseDiffusion ||
+                               component == ModelComponent::AnimateDiff;
+        auto type            = params.attn_type;
+        if (!diffusion && (type == AttnType::Sage || type == AttnType::Int8 || type == AttnType::Sol || type == AttnType::Spark))
+            type = params.fallback_attn_type;
+        switch (type) {
+            case AttnType::Flash:
+                return SDAttentionType::FLASH;
+            case AttnType::Off:
+                return SDAttentionType::DEFAULT;
+            case AttnType::Sage:
+                return SDAttentionType::SAGE;
+            case AttnType::Int8:
+                return SDAttentionType::INT8;
+            case AttnType::Sol:
+                return SDAttentionType::SOL;
+            case AttnType::Spark:
+                return SDAttentionType::SPARK;
+            case AttnType::Auto:
+                break;
+        }
+        return supports_operation(BackendProbeOperation::FlashAttention) ? SDAttentionType::FLASH : SDAttentionType::DEFAULT;
     }
 
     bool ModelRuntime::conv_direct_for(bool conv3d) {
@@ -457,7 +480,7 @@ namespace sd::dgl::models {
 
     void ModelRuntime::configure_runner(GGMLRunner& runner, bool conv_direct) {
         runner.set_scale_overrides(params.linear_scale, params.attn_scale, params.conv_scale);
-        runner.set_flash_attention_enabled(flash_attention_for());
+        runner.set_attention_type(attention_type_for());
         if (conv_direct) {
             runner.set_conv2d_direct_enabled(conv_direct_for(false));
             runner.set_conv3d_direct_enabled(conv_direct_for(true));
@@ -487,14 +510,14 @@ namespace sd::dgl::models {
     }
 
     bool ModelRuntime::attach_loras() {
-        if (model_.lora_mode() == LORA_APPLY_IMMEDIATELY && !apply_lora_immediately_)
-            throw std::runtime_error("immediately is unsupported by this model's weight layout");
-        if (!apply_lora_immediately_ &&
+        if (model_.lora_mode() == LORA_APPLY_MERGE && !merge_lora_weights_)
+            throw std::runtime_error("LoRA mode 'merge' is unsupported by this model's weight layout");
+        if (!merge_lora_weights_ &&
             std::none_of(model_.runners_.begin(), model_.runners_.end(), [](const auto& runner) { return bool(runner.set_adapter); }))
-            throw std::runtime_error("at_runtime is unsupported by this model runner");
+            throw std::runtime_error("LoRA mode 'forward' is unsupported by this model runner");
 
         sd::ParallelScope tensor_scope(model_.tensor_executor.get());
-        if (!model_.prepare_loras(version, backend_manager, module, model_.n_threads, apply_lora_immediately_))
+        if (!model_.prepare_loras(version, backend_manager, module, model_.n_threads, merge_lora_weights_))
             return false;
         catalog_revision_ = model_.model_weights->loader().revision();
         return true;

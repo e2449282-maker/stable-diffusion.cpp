@@ -7,12 +7,13 @@
 #include <iterator>
 #include <limits>
 
-#include "core/ggml_graph_cut.h"
+#include "core/max_vram.h"
 #include "core/probe/backend_probe.h"
 #include "core/util.h"
 #include "dgl/model_value.h"
 #include "dgl/models/component_sources.h"
 #include "dgl/models/lora.h"
+#include "dgl/run_events.h"
 
 namespace sd::dgl {
 
@@ -23,7 +24,6 @@ namespace sd::dgl {
         model_execution_.backend_probes       = std::make_shared<BackendProbeCache>();
         model_execution_.family_probes        = std::make_shared<models::FamilyProbeCache>();
         model_execution_.defer_initialization = true;
-        models->set_retain_weights(true);
         models->set_idle_resource_eviction([this] { return evict_idle_resource(); });
     }
 
@@ -48,6 +48,18 @@ namespace sd::dgl {
         LOG_VERBOSE("DGL unloaded idle %s", type_name(oldest->second.value.type()).c_str());
         resources.erase(oldest);
         return true;
+    }
+
+    void Context::unload_models() {
+        const auto cached = resources.size();
+        for (auto it = resources.begin(); it != resources.end();) {
+            if (is_model_kind(it->second.value.type().kind))
+                it = resources.erase(it);
+            else
+                ++it;
+        }
+        if (const auto unloaded = cached - resources.size(); unloaded != 0)
+            LOG_VERBOSE("DGL unloaded %zu cached model components", unloaded);
     }
 
     static size_t parse_max_ram(const std::string& value) {
@@ -102,12 +114,7 @@ namespace sd::dgl {
             current = enabled;
         }
         // Runner sessions and weight storage take their settings from the model at initialization.
-        for (auto it = resources.begin(); it != resources.end();) {
-            if (is_model_kind(it->second.value.type().kind))
-                it = resources.erase(it);
-            else
-                ++it;
-        }
+        unload_models();
     }
 
     void Context::set(const std::string& key, const std::string& value) {
@@ -116,6 +123,15 @@ namespace sd::dgl {
             if (!parse_strict_bool(value, enabled))
                 throw std::runtime_error("embed_metadata expects a boolean");
             embed_metadata = enabled;
+        } else if (key == "log_execution_time") {
+            if (!parse_strict_bool(value, log_execution_time))
+                throw std::runtime_error("log_execution_time expects a boolean");
+        } else if (key == "linear_type") {
+            SDBackendAssignment assignment;
+            std::string error;
+            if (!sd_parse_linear_type_assignment(value, &assignment, &error))
+                throw Error(SD_STATUS_INVALID_ARGUMENT, error);
+            linear_type_ = std::move(assignment);
         } else if (key == "auto_fit") {
             if (!parse_strict_bool(value, auto_fit_))
                 throw std::runtime_error("auto_fit expects a boolean");
@@ -125,7 +141,7 @@ namespace sd::dgl {
                 throw std::runtime_error("batched_cfg expects a boolean");
             batched_cfg = enabled;
         } else if (key == "max_vram") {
-            ggml_graph_cut::MaxVramAssignment limit;
+            MaxVramAssignment limit;
             std::string error;
             if (!limit.parse(value, &error) || !limit.canonicalize_backend_keys(&error))
                 throw std::runtime_error(error);
@@ -191,9 +207,14 @@ namespace sd::dgl {
         const auto& [name, operation] = registration;
         const auto kind               = operation.output.type.kind;
         nlohmann::json key            = {{"operation", name}};
-        auto prepared                 = operation.prepare(args);
-        key["params"]                 = std::move(prepared.key);
-        auto revision                 = std::move(prepared.revision);
+        if (operation.backend_module) {
+            const auto mode = linear_type_.get(*operation.backend_module);
+            if (!mode.empty())
+                args.insert_or_assign("linear_type", Value::literal(mode));
+        }
+        auto prepared = operation.prepare(args);
+        key["params"] = std::move(prepared.key);
+        auto revision = std::move(prepared.revision);
         ResourceKey identity{key.dump(), {}};
         auto argument_revision = revision.dump();
         const auto last_use    = ++resource_epoch;
@@ -203,6 +224,8 @@ namespace sd::dgl {
             return std::move(*value);
         }
         const bool model = is_model_kind(kind);
+        if (model)
+            report_run_progress("loading");
         ResourceLoadRequest request{*this, model ? identity.first : ""};
         auto value        = prepared.load(request);
         auto dependencies = model ? model_from_value(value).dependencies() : ModelLoader::Dependencies{};
@@ -227,7 +250,7 @@ namespace sd::dgl {
         nlohmann::json files    = nlohmann::json::object();
         nlohmann::json bindings = nlohmann::json::array();
         for (const auto& binding : loras->bindings)
-            bindings.push_back({file_key(binding.file->path, files), binding.weight});
+            bindings.push_back({file_key(binding.file->path, files), binding.weight, binding.require_match});
         auto lora_revision = files.dump();
         ResourceKey identity{source.key, nlohmann::json::array({int(loras->mode), std::move(bindings)}).dump()};
 

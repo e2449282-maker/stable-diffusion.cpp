@@ -18,13 +18,19 @@
 #include "name_conversion.h"
 
 namespace sd::api {
-    GenerationContext::GenerationContext(const sd_opt_t* source, Operation purpose)
-        : options(copy_options(source)), execution(true) {
+    GenerationModel::GenerationModel(std::shared_ptr<sd_opt_t> source, Operation purpose)
+        : options(std::move(source)) {
         const auto status = resolve(options.get(), purpose, config);
         if (status != SD_STATUS_OK)
             throw dgl::Error(status, sd_get_last_error());
-        const auto& settings = config.context;
+    }
+
+    GenerationContext::GenerationContext(const sd_opt_t* source, Operation purpose)
+        : model(copy_options(source), purpose), execution(!model.config.context.run_once) {
+        const auto& settings = model.config.context;
         execution.set("n_threads", std::to_string(settings.n_threads));
+        if (settings.linear_type)
+            execution.set("linear_type", settings.linear_type);
         execution.set("conditioning_cache_size", std::to_string(settings.conditioning_cache_size));
         for (const auto& [key, enabled] : std::map<std::string, bool>{
                  {"auto_fit", settings.auto_fit}, {"batched_cfg", settings.batched_cfg}, {"enable_mmap", settings.enable_mmap}, {"eager_load", settings.eager_load}, {"disable_prefetch", settings.disable_prefetch}, {"disable_segmented_compute", settings.disable_segmented_compute}})
@@ -33,6 +39,9 @@ namespace sd::api {
             execution.set("max_vram", settings.max_vram);
         if (settings.max_ram && *settings.max_ram)
             execution.set("max_ram", settings.max_ram);
+        if (settings.attn_type && *settings.attn_type &&
+            ((settings.flash_attn_mode && *settings.flash_attn_mode) || settings.flash_attn || settings.diffusion_flash_attn || settings.sage_attn))
+            LOG_WARN("attn_type is set; ignoring flash_attn_mode, flash_attn, diffusion_flash_attn and sage_attn");
         if (settings.rpc_servers && *settings.rpc_servers && !add_rpc_devices(settings.rpc_servers))
             throw dgl::Error(SD_STATUS_LOAD_FAILED, "cannot register RPC devices");
     }
@@ -46,9 +55,26 @@ namespace sd::api {
         return false;
     }
 
-    const ModelDefinition& GenerationContext::model_definition() {
-        std::lock_guard<std::recursive_mutex> lock(mutex);
-        check_cancelled();
+    const ModelDefinition& GenerationModel::definition(GenerationContext& context) {
+        std::lock_guard<std::recursive_mutex> lock(context.mutex);
+        struct ProbeGuard {
+            dgl::Context& execution;
+
+            explicit ProbeGuard(dgl::Context& context)
+                : execution(context) {
+                std::unique_lock<std::mutex> lock(execution.mutex, std::try_to_lock);
+                if (!lock.owns_lock() || execution.probing_model)
+                    throw dgl::Error(SD_STATUS_BUSY, "DGL context is busy");
+                execution.probing_model = true;
+            }
+
+            ~ProbeGuard() {
+                std::lock_guard<std::mutex> lock(execution.mutex);
+                execution.probing_model = false;
+            }
+        } probe(context.execution);
+        FileAccessScope access(context.execution.file_access);
+        context.check_cancelled();
         const auto& settings = config.context;
         const auto* path     = settings.diffusion_model_path && *settings.diffusion_model_path ? settings.diffusion_model_path : settings.model_path;
         if (!path || !*path)
@@ -107,7 +133,7 @@ namespace sd::api {
                             embedded_audio_vae = settings.vae_path;
                     }
                 }
-                check_cancelled();
+                context.check_cancelled();
                 family             = detected;
                 probe_dependencies = std::move(dependencies);
                 LOG_INFO("Detected model family: %s (%s)", sd_version_name(family), std::filesystem::u8path(path).filename().u8string().c_str());
@@ -125,36 +151,41 @@ namespace sd::api {
         return *definition;
     }
 
+    bool supports_generation(const ModelDefinition& definition, bool video) {
+        return definition.traits.supports_video_generation == video && definition.version != VERSION_ESRGAN &&
+               definition.version != VERSION_KANDINSKY_IMAGESR && definition.version != VERSION_SEEDVR2 && definition.version != VERSION_RELAY_VSR;
+    }
+
     void GenerationContext::check_cancelled() const {
         if (cancellation.load(std::memory_order_relaxed) == SD_CANCEL_ALL)
             throw dgl::Error(SD_STATUS_CANCELLED, "generation cancelled");
     }
 
-    GenerationRun::GenerationRun(GenerationContext& context)
-        : context_(context) {
-        std::unique_lock<std::recursive_mutex> lock(context_.mutex, std::try_to_lock);
-        if (!lock.owns_lock() || context_.executing)
+    dgl::RunCallbacks GenerationRun::begin(GenerationContext& context) {
+        std::unique_lock<std::recursive_mutex> lock(context.mutex, std::try_to_lock);
+        if (!lock.owns_lock() || context.executing)
             throw dgl::Error(SD_STATUS_BUSY, "context is busy");
-        context_.executing = true;
+        std::unique_lock<std::mutex> execution_lock(context.execution.mutex, std::try_to_lock);
+        if (!execution_lock.owns_lock() || context.execution.active_run || context.execution.probing_model)
+            throw dgl::Error(SD_STATUS_BUSY, "DGL context is busy");
+        context.execution.generating = true;
+        context.executing            = true;
+        return context.execution.callbacks;
     }
+
+    GenerationRun::GenerationRun(GenerationContext& context)
+        : context_(context), events_(begin(context)) {}
 
     GenerationRun::~GenerationRun() {
         std::lock_guard<std::recursive_mutex> lock(context_.mutex);
-        context_.active_run           = nullptr;
-        context_.execution.active_run = nullptr;
+        std::lock_guard<std::mutex> execution_lock(context_.execution.mutex);
+        context_.execution.generating = false;
         context_.cancellation.store(SD_CANCEL_RESET);
         context_.executing = false;
     }
 
-    static void generation_progress(const sd_generation_progress_t* info, void* data) {
-        auto& context   = *static_cast<GenerationContext*>(data);
-        auto translated = *info;
-        translated.sample_pass += context.sample_pass;
-        if (context.progress)
-            context.progress(&translated, context.progress_data);
-    }
-
-    dgl::Value execute_program(GenerationContext& context, const GenerationProgram& program, const dgl::Graph* compiled) {
+    dgl::Value GenerationRun::execute_program(const GenerationProgram& program, const dgl::Graph* compiled) {
+        auto& context = context_;
         context.check_cancelled();
         FileAccessScope access(context.execution.file_access);
         dgl::Graph graph;
@@ -163,29 +194,25 @@ namespace sd::api {
             compiled = &graph;
         }
         context.check_cancelled();
-        dgl::RunCallbacks callbacks;
-        callbacks.progress      = generation_progress;
-        callbacks.progress_data = &context;
-        dgl::RunEvents events(callbacks, true);
         struct ActiveRun {
             GenerationContext& context;
-            dgl::RunEvents& events;
             ~ActiveRun() {
                 std::lock_guard<std::recursive_mutex> lock(context.mutex);
-                context.sample_pass += events.preview_info().sample_pass;
+                std::lock_guard<std::mutex> execution_lock(context.execution.mutex);
                 context.active_run           = nullptr;
                 context.execution.active_run = nullptr;
             }
-        } active{context, events};
+        } active{context};
         {
             std::lock_guard<std::recursive_mutex> lock(context.mutex);
-            context.active_run           = &events;
-            context.execution.active_run = &events;
-            if (context.cancellation.load() == SD_CANCEL_ALL)
-                events.cancel();
+            std::lock_guard<std::mutex> execution_lock(context.execution.mutex);
+            context.active_run           = &events_;
+            context.execution.active_run = &events_;
+            events_.set_cancelled(context.cancellation.load() == SD_CANCEL_ALL);
         }
-        dgl::RunEventsScope scope(events);
-        dgl::RunState state{context.execution, events};
+        dgl::RunEventsScope scope(events_);
+        dgl::RunState state{context.execution, events_};
+        events_.begin_execution();
         LOG_DEBUG("Executing DGL program:\n%s", compiled->source.c_str());
         return dgl::run(*compiled, state, program.inputs);
     }
@@ -206,13 +233,18 @@ namespace sd::api {
         if (status != SD_STATUS_OK)
             return status;
         context.check_cancelled();
+        const auto& sampling = context.model.definition(context).sampling;
+        if (sampling.default_sample_steps && !is_set(snapshot.get(), "sample.steps"))
+            config.image.sample_params.sample_steps = *sampling.default_sample_steps;
+        if (sampling.default_txt_cfg && !is_set(snapshot.get(), "sample.guidance.txt_cfg"))
+            config.image.sample_params.guidance.txt_cfg = *sampling.default_txt_cfg;
         const auto seed = resolved_seed(config.image.seed);
         auto result     = std::make_unique<sd_result_t>();
         for (int i = 0; i < config.image.batch_count; ++i) {
             if (context.cancellation.load() == SD_CANCEL_NEW_LATENTS)
                 break;
             auto program = image_program(context, config.image, snapshot.get(), int64_t((uint64_t(seed) + uint64_t(i)) & INT64_MAX));
-            auto value   = execute_program(context, program);
+            auto value   = request.execute_program(program);
             append_program_image(*result, value, program.source);
         }
         if (result->images.empty())
@@ -230,7 +262,7 @@ namespace sd::api {
         if (status != SD_STATUS_OK)
             return status;
         auto program = video_program(context, config.video, snapshot.get(), resolved_seed(config.video.seed));
-        auto value   = execute_program(context, program);
+        auto value   = request.execute_program(program);
         auto result  = std::make_unique<sd_result_t>();
         set_program_video(*result, value, program.source);
         context.check_cancelled();

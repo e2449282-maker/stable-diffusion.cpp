@@ -19,8 +19,8 @@ See the [C API guide](../guides/c_api.md) for keys, value types and ownership ru
 | `src/api/templates/` | Complete DGL execution flows and a few shared helpers. |
 | `src/api/program_result.cpp` | Adaptation of DGL tensors and dictionaries to C results. |
 | `src/api/generation_metadata.cpp` | Image parameter and WebUI infotext extraction through the metadata C API. |
-| `src/api/image_metadata.cpp` | Container metadata reading and text/JSON reports through `sd_read_metadata()`. |
-| `src/api/media_metadata.cpp`, `metadata.h` | Shared metadata encoding and C access to PNG/JPEG/XMP/AVI chunks. |
+| `src/api/image_metadata.cpp` | Container metadata reports and embedded DGL extraction through `sd_read_media_metadata()`. |
+| `src/api/media_metadata.cpp`, `metadata.h` | Shared PNG/JPEG/XMP/AVI metadata encoding. |
 | `src/core/option_types.h/.cpp` | Internal mode enums, name lookup and parsing. |
 
 Options are validated and converted at the API boundary. The translator renders
@@ -58,13 +58,17 @@ copying tensor payloads. DGL outputs are adapted at the result boundary.
 Internal producers with an `sd::Tensor<T>` can
 move it directly into a handle. Video results keep per-frame tensors and assemble
 a contiguous video tensor only when requested. Cached assembly is synchronized.
-Preview tensors are independent snapshots and may be retained by callbacks.
+Generation shares the DGL context's progress registration and keeps one progress
+dispatcher across the DGL programs in a batch. Preview tensors in a sampling
+event are independent snapshots and may be retained by the callback.
 Results retain the exact compiled DGL source. WebUI conversion and media metadata
 embedding are separate from inference and never rebuild the execution program.
 `src/api/generation_metadata.cpp` parses the source once to produce image
 parameters and WebUI infotext together. Examples obtain this JSON through
 `sd_get_generation_metadata()` without compiling or calling the DGL parser.
-Container reading and metadata chunk generation also use the public C API.
+The CLI and server read containers through `sd_read_media_metadata()` on bytes
+they have already read, so file access checks stay with the caller. The CLI
+formats the text report. The library's encoders write container metadata.
 Examples have no private `src` include path and retain generated DGL source
 without legacy JSON conversion or LoRA path rewriting.
 The translator uses an explicit `llm_path` as the text encoder's main `path`, falling back to
@@ -74,12 +78,9 @@ Context creation snapshots options without loading weights. Family probing is
 lazy and tracks actual file dependencies. The complete request stays busy during
 probing, compilation, batch gaps and execution. File permissions are checked
 before probing and on every DGL resource access, including cache hits.
-`sd_ctx_prepare()` runs a component-only template using the same loading
-parameters as generation. Server startup and model selection call it after
-installing file permissions, before publishing `ready`. Capability queries read
-an atomic snapshot of the last detected type and do not acquire a generation
-run or reset its cancellation state. Only an initial probe takes the context
-lock.
+Generation templates load their required components as part of execution.
+Capability queries read the detected family under the context lock and probe it
+on demand. They leave the generation cancellation state untouched.
 
 C++ validates inputs, resolves model defaults, prepares geometry and binds host
 tensors. Templates describe complete execution flows and optional stages;

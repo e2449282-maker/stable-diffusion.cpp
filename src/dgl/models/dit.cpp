@@ -1,10 +1,12 @@
 #include "dgl/models/dit.h"
 
+#include <algorithm>
 #include <utility>
 
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
 #include "core/ggml_tensor_utils.h"
 #include "core/util.h"
+#include "dgl/diagnostic.h"
 #include "dgl/models/component_builders.h"
 #include "dgl/models/component_sources.h"
 #include "dgl/models/control.h"
@@ -23,6 +25,18 @@ namespace sd::dgl::models {
     DiT::DiT(std::shared_ptr<ModelManager> manager, std::shared_ptr<SDBackendPool> backends)
         : Model(std::move(manager)),
           runtime_(*this, std::move(backends), ModelComponent::Diffusion, SDBackendModule::DIFFUSION, [this] { return build_runners(); }) {}
+
+    bool DiT::supports_batched_cfg() {
+#ifdef SD_USE_UPSTREAM_GGML
+        // Upstream SYCL group normalization only writes the first sample (#2510).
+        const auto backends = runtime_.backend_manager.runtime_backends(SDBackendModule::DIFFUSION);
+        return std::none_of(backends.begin(), backends.end(), [](ggml_backend_t backend) {
+            return sd_backend_is(backend, "SYCL");
+        });
+#else
+        return true;
+#endif
+    }
 
     int DiT::get_latent_channel() const {
         return find_model_definition(version())->geometry.latent_channels;
@@ -61,7 +75,7 @@ namespace sd::dgl::models {
         if (high_noise_diffusion_model) {
             runtime_.configure_runner(*high_noise_diffusion_model, true);
         }
-        if (runtime_.params.sage_attn && !set_sage_attention_enabled(true)) {
+        if (!check_quantized_attention(diffusion_model->attention_type())) {
             return false;
         }
         return runtime_.register_runner_params(runtime_.component, diffusion_model) &&
@@ -124,45 +138,43 @@ namespace sd::dgl::models {
         LOG_VERBOSE("loaded alphas_cumprod from model file");
     }
 
-    bool DiT::set_sage_attention_enabled(bool enabled) {
-        if (!diffusion_model) {
-            return false;
+    bool DiT::check_quantized_attention(SDAttentionType type) {
+        if (type != SDAttentionType::SAGE && type != SDAttentionType::INT8) {
+            return true;
         }
-        if (enabled) {
+        const bool int8  = type == SDAttentionType::INT8;
+        const char* name = int8 ? "INT8 attention" : "SageAttention";
 #ifndef SD_USE_UPSTREAM_GGML
-            auto* ctx = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
-            if (ctx == nullptr) {
-                return false;
-            }
-            auto* q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 128, 1, 1);
-            auto* k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 128, 1, 1);
-            auto* v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 128, 1, 1);
-            GGMLRunnerContext probe_ctx;
-            probe_ctx.ggml_ctx = ctx;
-            auto* op           = ggml_ext_sage_attn(&probe_ctx, q, k, v, 1.f / sqrtf(128.f), GGML_SAGE_ATTN_AUTO);
-            bool supported     = true;
-            for (auto backend : runtime_.backend_manager.runtime_backends(SDBackendModule::DIFFUSION)) {
-                if (!ggml_backend_supports_op(backend, op)) {
-                    LOG_ERROR("SageAttention is unavailable on %s; it requires patched GGML, CUDA Toolkit 12.0 or newer, and SM80 or newer kernels",
-                              ggml_backend_name(backend));
-                    supported = false;
-                }
-            }
-            ggml_free(ctx);
-            if (!supported) {
-                return false;
-            }
-#else
-            LOG_ERROR("SageAttention requires -DSD_USE_UPSTREAM_GGML=OFF and a CUDA backend");
+        auto* ctx = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
+        if (ctx == nullptr) {
             return false;
+        }
+        auto* q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 128, 1, 1);
+        auto* k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 128, 1, 1);
+        auto* v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 128, 1, 1);
+        GGMLRunnerContext probe_ctx;
+        probe_ctx.ggml_ctx = ctx;
+        auto* op           = ggml_ext_sage_attn(&probe_ctx, q, k, v, 1.f / sqrtf(128.f), int8 ? GGML_SAGE_ATTN_INT8 : GGML_SAGE_ATTN_AUTO);
+        bool supported     = true;
+        for (auto backend : runtime_.backend_manager.runtime_backends(SDBackendModule::DIFFUSION)) {
+            if (!ggml_backend_supports_op(backend, op)) {
+                LOG_ERROR("%s is unavailable on %s; it requires patched GGML, CUDA Toolkit 12.0 or newer, and %s or newer kernels",
+                          name, ggml_backend_name(backend), int8 ? "SM75" : "SM80");
+                supported = false;
+            }
+        }
+        ggml_free(ctx);
+        if (!supported) {
+            return false;
+        }
+#else
+        LOG_ERROR("%s requires -DSD_USE_UPSTREAM_GGML=OFF and a CUDA backend", name);
+        return false;
 #endif
-        }
-        diffusion_model->set_sage_attention_enabled(enabled);
-        if (high_noise_diffusion_model) {
-            high_noise_diffusion_model->set_sage_attention_enabled(enabled);
-        }
-        if (enabled) {
-            LOG_INFO("Using SageAttention in the diffusion model; CUDA selects the supported kernel, unsupported layers use flash/default attention");
+        if (int8) {
+            LOG_INFO("Using INT8 attention in the diffusion model; unsupported layers use flash attention");
+        } else {
+            LOG_INFO("Using SageAttention in the diffusion model; CUDA selects the supported kernel, unsupported layers use flash attention");
         }
         return true;
     }
@@ -336,9 +348,13 @@ namespace sd::dgl::models {
                                              ? std::vector<float>{step.semantic_sigma * TIMESTEPS, base_times.front()}
                                          : separate_audio_time ? process_ltxav_video_timesteps(base_times, step.base, step.mask)
                                                                : process_timesteps(base_times, step.base, step.mask);
-        auto input                     = x * scaling[2];
-        if (step.mask_input)
-            step.blend_mask(input);
+        sd::Tensor<float> scaled;
+        if (scaling[2] != 1.f || (step.mask_input && !step.mask.empty())) {
+            scaled = x * scaling[2];
+            if (step.mask_input)
+                step.blend_mask(scaled);
+        }
+        const auto& input = scaled.empty() ? x : scaled;
         sd::Tensor<float> cached;
         if (step.cache && step.cache->before_condition(&condition, input, &cached)) {
             return {std::move(cached), scaling[0], scaling[1]};
@@ -375,7 +391,7 @@ namespace sd::dgl::models {
         } else if (version() == VERSION_FLUX3) {
             params.extra = Flux3DiffusionExtra{present(target_time)};
         } else if (version() == VERSION_QWEN_IMAGE_2_1) {
-            params.extra = QwenImage21DiffusionExtra{&condition.c_token_types};
+            params.extra = QwenImage21DiffusionExtra{&condition.c_token_types, step.qwen_prefix_id};
         } else if (sd_version_is_anima(version())) {
             params.extra = AnimaDiffusionExtra{present(condition.c_t5_ids), present(condition.c_t5_weights)};
         } else if (sd_version_is_wan(version())) {
@@ -395,7 +411,8 @@ namespace sd::dgl::models {
                                                    present(condition.c_ref_audios), present(condition.c_reference_blocks),
                                                    options.audio_length, options.video_sigma_shift, options.audio_sigma_shift, step.target_sigma};
         } else if (sd_version_is_ltxav(version())) {
-            params.extra = LTXAVDiffusionExtra{nullptr, present(audio_time), options.audio_length, options.fps, present(options.video_positions), first(condition.extra_c_crossattns)};
+            params.extra = LTXAVDiffusionExtra{nullptr, present(audio_time), options.audio_length, options.fps,
+                                               present(options.video_positions), first(condition.extra_c_crossattns), present(step.mask)};
         } else if (sd_version_is_minit2i(version())) {
             params.extra = MiniT2IDiffusionExtra{params.y};
         } else if (sd_version_is_sensenova_u1(version())) {
@@ -406,7 +423,15 @@ namespace sd::dgl::models {
                 z_image_controls.push_back(binding->model->z_image_input(*binding, input));
             params.extra = ZImageDiffusionExtra{nullptr, 1.f, &z_image_controls};
         }
+        diffusion_model->clear_device_memory_error();
         auto result = diffusion_model->compute(n_threads, params);
+        if (result.empty()) {
+            const auto& error = diffusion_model->device_memory_error();
+            if (!error.empty()) {
+                throw Error(SD_STATUS_OUT_OF_MEMORY, error);
+            }
+            throw std::runtime_error("diffusion compute failed");
+        }
         if (result.shape() != shape) {
             throw std::runtime_error("diffusion output shape " + sd::tensor_shape_to_string(result.shape()) +
                                      " does not match input " + sd::tensor_shape_to_string(shape));
