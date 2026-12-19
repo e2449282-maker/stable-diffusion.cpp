@@ -66,6 +66,15 @@ def phase_times(log):
     for field, pattern in patterns.items():
         matches = re.findall(pattern, log, re.I)
         phases[field] = float(matches[0]) if len(matches) == 1 else None
+    # Newer DGL executors report operator timings in seconds or milliseconds.
+    # Prefer these outer timings over nested graph logs, without double counting.
+    for operator, field in (("encode_prompt", "conditioning_s"), ("sample", "denoise_s"),
+                            ("vae_decode", "decode_s")):
+        times = re.findall(rf"\b{operator} completed in (\d+(?:\.\d+)?) (ms|s)\b", log)
+        if times:
+            seconds = [float(value) / (1000 if unit == "ms" else 1) for value, unit in times]
+            phases[field] = (sum(seconds) if operator == "encode_prompt"
+                             else seconds[0] if len(seconds) == 1 else None)
     return phases
 
 

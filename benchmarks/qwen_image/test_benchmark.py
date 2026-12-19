@@ -55,6 +55,26 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(benchmark.phase_times("No completed phases"),
                          {"conditioning_s": None, "denoise_s": None, "decode_s": None})
 
+    def test_dgl_operator_seconds_and_milliseconds(self):
+        log = (
+            "[I] computing condition graph completed, taking 2500 ms\n"
+            "[I] encode_prompt completed in 3.58 s --- executor.cpp:22\n"
+            "[I] encode_prompt completed in 2.99 s --- executor.cpp:22\n"
+            "[I] sample completed in 135.18 s --- executor.cpp:22\n"
+            "[I] vae_decode completed in 991.12 ms --- executor.cpp:22\n"
+            "[I] DGL execution completed in 143.40 s --- executor.cpp:22\n"
+        )
+        phases = benchmark.phase_times(log)
+        self.assertAlmostEqual(phases["conditioning_s"], 6.57)
+        self.assertAlmostEqual(phases["decode_s"], 0.99112)
+        self.assertEqual(phases["denoise_s"], 135.18)
+
+    def test_dgl_ambiguous_timings_stay_empty(self):
+        log = "sample completed in 1 s\nvae_decode completed in 200 ms\n" * 2
+        phases = benchmark.phase_times(log)
+        self.assertIsNone(phases["denoise_s"])
+        self.assertIsNone(phases["decode_s"])
+
     def test_png_dimensions_and_truncation(self):
         with tempfile.TemporaryDirectory() as temp:
             image = Path(temp) / "image.png"
