@@ -14,7 +14,13 @@ Diffusion model(SD,Flux,Wan,...) inference in pure C/C++
 
 课程分支 `course/qwen-image-benchmark` 以固定上游提交 `0d71f96` 为实验后端，包含 [Qwen-Image 基准、构建及复现指南](benchmarks/qwen_image/README.md)。实现三场景量化、采样步数、显存管理预算的消融，以及资产校验、容量错误自动回退和测试。
 
-核心项目独立于面向上游的文档候选分支 `pr/qwen-image-low-memory`，上游候选只包含模型指南改动。
+| 评阅入口 | 内容 |
+|---|---|
+| [正式报告与证据](https://github.com/e2449282-maker/qwen-image-materials) | 三场景配对加速比中位数 3.38 倍。首次成功 14/15，保留失败日志并同参补跑一项 |
+| [离线核对](https://github.com/e2449282-maker/qwen-image-materials/blob/main/tools/verify_archive.py) | 对照负载、命令、日志、GPU 采样、PNG 及重算统计，无需权重 |
+| [独立新版验证](https://github.com/e2449282-maker/qwen-image-materials/tree/main/raw/upstream-4aaf34b) | 4aaf34b 版 DGL 与两种 CLI 预算逐像素核对，独立于正式统计 |
+
+课程改动集中在 [benchmarks/qwen_image](benchmarks/qwen_image/)。下文为上游项目说明。正式复测须使用 0d71f96 的发行包，当前分支含更新的上游源码。
 
 ***Note that this project is under active development. \
 API and command-line option may change frequently.***
