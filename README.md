@@ -18,6 +18,7 @@ Diffusion model(SD,Flux,Wan,...) inference in pure C/C++
 |---|---|
 | [正式报告与证据](https://github.com/e2449282-maker/qwen-image-materials) | 三场景配对加速比中位数 3.38 倍。首次成功 14/15，保留失败日志并同参补跑一项 |
 | [离线核对](https://github.com/e2449282-maker/qwen-image-materials/blob/main/tools/verify_archive.py) | 对照负载、命令、日志、GPU 采样、PNG 及重算统计，无需权重 |
+| [组件放置对照实验](https://github.com/e2449282-maker/qwen-image-materials/blob/main/PLACEMENT.md) | 3 种权重放置、12 次 CLI 推理、独立工作集和整卡采样，支持混合部署 |
 | [独立新版验证](https://github.com/e2449282-maker/qwen-image-materials/tree/main/raw/upstream-4aaf34b) | 4aaf34b 版 DGL 与两种 CLI 预算逐像素核对，独立于正式统计 |
 
 课程改动集中在 [benchmarks/qwen_image](benchmarks/qwen_image/)。下文为上游项目说明。正式复测须使用 0d71f96 的发行包，当前分支含更新的上游源码。

@@ -55,3 +55,31 @@ python ./benchmarks/qwen_image/deploy.py --cli ../runtime/sd-cli.exe `
   --models ../models --output ../deployment --seed 4217 `
   --prompt "A red mug beside a blue bottle on a wooden desk" --policy latency
 ```
+
+## 按组件选择权重放置
+
+`deploy.py` 的 `--placement` 与 `--policy` 独立。前者选择权重来源，后者选择初次尝试的受管理显存预算。三种方式均使用 Vulkan 计算。固定消融和早期部署的默认行为保持不变。
+
+| 参数 | 扩散权重 | 文本编码器与 VAE | 适用条件 |
+|---|---|---|---|
+| `disk`（默认） | 磁盘 | 磁盘 | 主机内存紧张，允许重复读入 |
+| `cpu` | 优先 RAM | 优先 RAM | 主机有充足余量，可复用权重 |
+| `mixed` | 优先 RAM | 磁盘 | 希望减少重复加载扩散权重，其他组件按需读取 |
+
+容量错误只允许一次低预算全磁盘重试，若初次已用该组合则直接结束。超时、无效输入和损坏成图均不触发重试。检查 deployment.json、每次的 run.json 和原始日志。不同引擎的容量提示可能有差异。
+
+### 重跑本机 Windows 配对实验
+
+从两个仓库的父目录执行。下载 [Vulkan 4aaf34b](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1260-4aaf34b) 并解压到 .work/sd-1260。权重仍用 assets.json 中的 Q2_K、Qwen2.5-VL 和 VAE。以下各命令使用独立新目录。运行前确认 Vulkan0 与 nvidia-smi 的 GPU 0 对应。
+
+```powershell
+python -m pip install Pillow psutil
+$root = "qwen-image-core/benchmarks/qwen_image"
+$common = @("--cli", ".work/sd-1260/sd-cli.exe", "--models", ".work/models")
+python "$root/deploy.py" @common --placement mixed --policy latency --seed 4217 --prompt "A red cup on a desk" --output replay-demo
+python "$root/placement.py" @common --compare cpu --reference disk --output replay-cpu
+python "$root/placement.py" @common --compare mixed --reference disk --output replay-mixed
+python "$root/placement.py" @common --compare mixed --reference cpu --output replay-direct
+```
+
+脚本对静物输入依次运行 A、B、B、A，每个进程单独计时，不使用部署回退。A 为 compare，B 为 reference。每约 200 ms 采集 sd-cli 的工作集、私有提交量和系统可用物理内存，另用 nvidia-smi 采集整卡显存。采样峰值仅代表观测值。系统缓存和其他程序仍可能影响排序。详细结果见[对照实验](https://github.com/e2449282-maker/qwen-image-materials/blob/main/PLACEMENT.md)。
