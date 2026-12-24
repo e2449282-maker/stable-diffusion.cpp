@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from benchmark import SUITE, WEIGHTS, run_one, write_json
+from benchmark import PLACEMENTS, SUITE, WEIGHTS, run_one, write_json
 
 
 def capacity_failure(record, log):
@@ -25,6 +25,8 @@ def main():
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--seed", required=True, type=int)
     parser.add_argument("--policy", choices=("latency", "memory"), default="latency")
+    parser.add_argument("--placement", choices=tuple(PLACEMENTS), default="disk",
+                        help="Initial parameter storage. Capacity retry always uses disk.")
     parser.add_argument("--backend", default="vulkan0")
     parser.add_argument("--gpu-index", default=0, type=int)
     parser.add_argument("--timeout", default=2100, type=int)
@@ -39,15 +41,16 @@ def main():
     case = {"id": "custom", "prompt": args.prompt, "seed": args.seed}
     configs = {item["id"]: item for item in suite["configs"]}
     first = "combined" if args.policy == "latency" else "memory"
-    attempts = [run_one(args, suite, case, configs[first], f"attempt-01-{first}")]
+    attempts = [run_one(args, suite, case, configs[first], f"attempt-01-{first}", args.placement)]
     log_path = args.output / attempts[0]["id"] / "engine.log"
     log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
-    if first == "combined" and capacity_failure(attempts[0], log):
+    if (first != "memory" or args.placement != "disk") and capacity_failure(attempts[0], log):
         attempts.append(run_one(args, suite, case, configs["memory"], "attempt-02-memory"))
     final = attempts[-1]
     success = bool(final["image_sha256"] and not final["error"])
     write_json(args.output / "deployment.json", {
-        "policy": args.policy, "attempts": [item["id"] for item in attempts],
+        "policy": args.policy, "initial_placement": args.placement,
+        "attempts": [item["id"] for item in attempts],
         "total_inference_wall_s": round(sum(item["wall_s"] for item in attempts), 4),
         "success": success, "image": f'{final["id"]}/image.png' if success else None,
     })

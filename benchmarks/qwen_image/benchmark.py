@@ -27,11 +27,18 @@ WEIGHTS = {
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def command(cli, model_dir, suite, case, config, output, backend):
+PLACEMENTS = {
+    "disk": ("--params-backend", "disk"),
+    "cpu": ("--offload-to-cpu",),
+    "mixed": ("--params-backend", "diffusion=cpu,te=disk,vae=disk"),
+}
+
+
+def command(cli, model_dir, suite, case, config, output, backend, placement="disk"):
     return [
         str(cli), "--diffusion-model", str(model_dir / WEIGHTS[config["weight"]]),
         "--llm", str(model_dir / WEIGHTS["encoder"]), "--vae", str(model_dir / WEIGHTS["vae"]),
-        "--backend", backend, "--params-backend", "disk", "--max-vram", str(config["max_vram"]),
+        "--backend", backend, *PLACEMENTS[placement], "--max-vram", str(config["max_vram"]),
         "--disable-prefetch",
         "--sampling-method", suite["sampler"], "--cfg-scale", str(suite["cfg"]),
         "--flow-shift", str(suite["flow_shift"]), "--rng", "cpu", "--threads", "8",
@@ -109,12 +116,12 @@ def write_json(path, data):
     staging.replace(path)
 
 
-def run_one(args, suite, case, config, run_id):
+def run_one(args, suite, case, config, run_id, placement="disk"):
     folder = args.output / run_id
     folder.mkdir(parents=True)
     image = folder / "image.png"
     log = folder / "engine.log"
-    argv = command(args.cli, args.models, suite, case, config, image, args.backend)
+    argv = command(args.cli, args.models, suite, case, config, image, args.backend, placement)
     monitor = GpuMonitor(args.gpu_index)
     started = datetime.now(timezone.utc).isoformat()
     return_code, issue, image_hash = None, None, None
