@@ -6,7 +6,7 @@
 
 1. 安装 Python 3.10 或更高版本，运行 `python -m pip install Pillow` 安装图像校验依赖。确保 `nvidia-smi` 在 PATH 中。
 2. 下载 [Windows Vulkan Release](https://github.com/leejet/stable-diffusion.cpp/releases/tag/master-1117-0d71f96) 和 [资产清单](assets.json) 中指定的四个模型组件。模型文件平铺到同一目录。各文件以清单中的 SHA-256 为准，可通过 `Get-FileHash -Algorithm SHA256 -LiteralPath <文件>` 检查。
-3. 使用发行包时，将 DLL 与 `sd-cli.exe` 放在同一目录。源码构建需 CMake、Visual Studio C++ 与 Vulkan SDK，先执行 `git submodule update --init --recursive`，再运行 `./benchmarks/qwen_image/build.ps1`。使用 `sd-cli.exe --list-devices` 检查 `Vulkan0` 和监控的 NVIDIA GPU 对应。
+3. 使用发行包时，将 DLL 与 `sd-cli.exe` 放在同一目录。源码构建请使用 x64 Developer PowerShell，准备 MSVC、CMake、Ninja 与 Vulkan SDK（含 glslc 和 SPIRV-Headers），在核心仓库根目录执行 `git submodule update --init ggml`，再运行 `./benchmarks/qwen_image/build.ps1 -Jobs 3 -CheckDevice`。脚本仅构建 PNG 实验需要的 Release 目标 sd-cli，输出在 build-qwen-vulkan/bin。使用 `sd-cli.exe --list-devices` 检查 `Vulkan0` 和监控的 NVIDIA GPU 对应。
 
 正式测量前可一次校验全部权重及原始发行 ZIP，输出机器可读的校验记录。文件以 8 MiB 块读取，不必一次装入主存；任一文件缺失、长度或指纹异常时，命令返回非零退出码。
 
@@ -58,7 +58,7 @@ python ./benchmarks/qwen_image/deploy.py --cli ../runtime/sd-cli.exe `
 
 ## 按组件选择权重放置
 
-`deploy.py` 的 `--placement` 与 `--policy` 独立。前者选择权重来源，后者选择初次尝试的受管理显存预算。三种方式均使用 Vulkan 计算。固定消融和早期部署的默认行为保持不变。
+`deploy.py` 的 `--placement` 与 `--policy` 独立。前者选择权重来源，后者选择初次尝试的步数与预算。三种方式均使用 Vulkan 计算。固定消融和早期部署的默认行为保持不变。
 
 | 参数 | 扩散权重 | 文本编码器与 VAE | 适用条件 |
 |---|---|---|---|
@@ -83,3 +83,37 @@ python "$root/placement.py" @common --compare mixed --reference cpu --output rep
 ```
 
 脚本对静物输入依次运行 A、B、B、A，每个进程单独计时，不使用部署回退。A 为 compare，B 为 reference。每约 200 ms 采集 sd-cli 的工作集、私有提交量和系统可用物理内存，另用 nvidia-smi 采集整卡显存。采样峰值仅代表观测值。系统缓存和其他程序仍可能影响排序。详细结果见[对照实验](https://github.com/e2449282-maker/qwen-image-materials/blob/main/PLACEMENT.md)。
+
+## 预览与反向重复计时
+
+在两个仓库的共同父目录运行。把 0d71f96 的 Windows Vulkan 发行包解压到 `.work/sd-vulkan`，把四份权重放入 `.work/models`。要求 Vulkan0 和 nvidia-smi 的 GPU 0 指向相同显卡。为防止覆盖数据，以下输出目录须尚未存在。
+
+```powershell
+$q = "qwen-image-core/benchmarks/qwen_image"
+$opts = @("--cli", ".work/sd-vulkan/sd-cli.exe", "--models", ".work/models")
+$prompt = (Get-Content "$q/workloads.json" -Raw | ConvertFrom-Json).cases[1].prompt
+python "$q/deploy.py" @opts --policy preview --placement disk --prompt $prompt --seed 1372 --output preview
+python "$q/latency.py" @opts --output latency-run
+```
+
+`preview` 使用 Q2_K、Euler 6 步、5 GiB，适合先检查构图与大字。默认 `latency` 保留 8 步。两者的容量回退均为全磁盘、8 步、3.5 GiB，所以回退后的图像和首次配置应分别记录。计时脚本不自动回退。
+
+`latency.py` 先用静物 8 步预热一次，再单独启动 18 次 CLI。三场景首轮分别从 20、8、6 步开始，次轮反转每个场景的顺序。用同场景同轮次的两个时延计算一个比值，汇总六个比值的中位数。配对数据见[资料仓库](https://github.com/e2449282-maker/qwen-image-materials/tree/main/raw/latency-0d71f96)。原始五组清单的字节保持不变，以便校验早期归档。
+
+### 用 4aaf34b 检查放置与预取
+
+```powershell
+python -m pip install psutil
+python "$q/repeat.py" --cli .work/sd-1260/sd-cli.exe --models .work/models --output repeat-run
+```
+
+默认对照为全磁盘、关闭预取。候选为混合放置、允许预取。每个场景两对，先后次序互换。若只想研究预取，在新输出目录使用 `--reference mixed`，使两边都选混合放置。比较结果包括逐次命令、进程工作集、整卡监控和 RGB 指纹。开启预取并不保证加速，故部署默认关闭。
+### 对容量错误保留单独补跑
+
+只有初始批次已完整结束、失败项明确为容量错误时才执行。保持原来的命令路径、模型文件和运行目录。使用已有 `batch.json` 还原任务计划，核对 CLI、输入清单指纹和参数，检查错误类型，再把需要补跑的任务写入空目录。该工具不会降低原计划的显存预算，也不会修改首次失败的日志。
+
+```powershell
+python "$q/retry_latency.py" @opts --batch latency-run --output latency-retry
+```
+
+部署策略与补测分别处理。前者允许改变预算以获得可用结果，后者只接受原参数。核验脚本会同时报告排除补跑场景轮次后的加速比。
