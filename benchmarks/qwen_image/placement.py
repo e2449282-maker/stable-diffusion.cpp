@@ -15,19 +15,22 @@ from PIL import Image
 import benchmark
 
 
-def placement_command(cli, models, suite, output, placement):
-    case = next(c for c in suite["cases"] if c["id"] == "still-life")
+def placement_command(cli, models, suite, output, placement, case_id="still-life", prefetch=False):
+    case = next(c for c in suite["cases"] if c["id"] == case_id)
     config = next(c for c in suite["configs"] if c["id"] == "combined")
-    return benchmark.command(cli, models, suite, case, config, output, "vulkan0", placement)
+    cmd = benchmark.command(cli, models, suite, case, config, output, "vulkan0", placement)
+    if prefetch:
+        cmd.remove("--disable-prefetch")
+    return cmd
 
 
-def run(args, suite, name, placement):
+def run(args, suite, name, placement, case_id="still-life", prefetch=False):
     import psutil
 
     folder = args.output / name
     folder.mkdir()
     image = folder / "image.png"
-    command = placement_command(args.cli, args.models, suite, image, placement)
+    command = placement_command(args.cli, args.models, suite, image, placement, case_id, prefetch)
     print(name, flush=True)
     monitor = benchmark.GpuMonitor(0)
     rows = []
@@ -93,7 +96,8 @@ def run(args, suite, name, placement):
         except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
             issue = str(error)
     log_text = (folder / "engine.log").read_text("utf-8", errors="replace")
-    record = dict(placement=placement, command=command, started_utc=stamp, pid=proc.pid,
+    record = dict(placement=placement, case_id=case_id, prefetch=prefetch,
+                  command=command, started_utc=stamp, pid=proc.pid,
                   wall_s=round(wall, 5), exit_code=code, error=issue,
                   rgb_sha256=digest, host_samples=len(rows), gpu_samples=len(samples),
                   peak_working_set_bytes=max((row[1] for row in rows), default=None),

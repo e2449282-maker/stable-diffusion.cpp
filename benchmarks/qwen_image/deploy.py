@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from benchmark import PLACEMENTS, SUITE, WEIGHTS, run_one, write_json
+from latency import profiles
 
 
 def capacity_failure(record, log):
@@ -24,7 +25,8 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--seed", required=True, type=int)
-    parser.add_argument("--policy", choices=("latency", "memory"), default="latency")
+    parser.add_argument("--policy", choices=("latency", "memory", "preview"), default="latency",
+                        help="8 steps at 5 GiB, 8 steps at 3.5 GiB or a 6-step preview at 5 GiB")
     parser.add_argument("--placement", choices=tuple(PLACEMENTS), default="disk",
                         help="Initial parameter storage. Capacity retry always uses disk.")
     parser.add_argument("--backend", default="vulkan0")
@@ -40,7 +42,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     case = {"id": "custom", "prompt": args.prompt, "seed": args.seed}
     configs = {item["id"]: item for item in suite["configs"]}
-    first = "combined" if args.policy == "latency" else "memory"
+    configs.update({item["id"]: item for item in profiles(suite)})
+    first = "combined" if args.policy == "latency" else args.policy
     attempts = [run_one(args, suite, case, configs[first], f"attempt-01-{first}", args.placement)]
     log_path = args.output / attempts[0]["id"] / "engine.log"
     log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""

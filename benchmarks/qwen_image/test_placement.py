@@ -60,6 +60,10 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(self.exercise("mixed", "latency", "RAM weight capacity exceeded"),
                          [("combined", "mixed"), ("memory", "disk")])
 
+    def test_preview_capacity_retry_uses_conservative_budget(self):
+        self.assertEqual(self.exercise("disk", "preview", "VRAM weight capacity exceeded"),
+                         [("preview", "disk"), ("memory", "disk")])
+
     def test_avoid_duplicate_attempt(self):
         self.assertEqual(self.exercise("disk", "memory", "RAM graph capacity exceeded"),
                          [("memory", "disk")])
